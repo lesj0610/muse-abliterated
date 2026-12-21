@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-abliterated"
+version = "0.1.0"
+description = "vLLM plugin that abliterates Muse-Glimmer models at inference time, without editing their weights"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+# vLLM is not declared: listing it makes uv and pip re-resolve the pins of an
+# installed vLLM (including source builds) and replace packages. A vLLM without
+# the Muse-Glimmer model code fails with an explicit error when the model loads.
+dependencies = []
+
+[project.scripts]
+muse-abliterate = "muse_abliterated.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+muse_abliterated = "muse_abliterated:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]
