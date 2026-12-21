@@ -186,6 +186,86 @@ def test_rejects_a_direction_that_is_not_a_tensor(tmp_path):
         main([str(base), str(tmp_path / "out"), "--direction", str(direction)])
 
 
+@pytest.mark.parametrize("what", ["missing", "damaged_safetensors", "damaged_pickle"])
+def test_an_unreadable_direction_is_a_usage_error_not_a_traceback(tmp_path, what):
+    base, _ = _base(tmp_path)
+    direction = tmp_path / ("v.safetensors" if what == "damaged_safetensors" else "v.pt")
+    if what != "missing":
+        direction.write_bytes(b"not a tensor file")
+
+    with pytest.raises(SystemExit, match="cannot read direction"):
+        main([str(base), str(tmp_path / "out"), "--direction", str(direction)])
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_shipped_direction_is_found_by_name_and_matches_its_recorded_hash(
+    tmp_path, monkeypatch
+):
+    import hashlib
+
+    from muse_abliterated.cli import BUNDLED_DIRECTIONS
+
+    shipped = BUNDLED_DIRECTIONS / "muse-glimmer-1.5-30b_point28.pt"
+    assert shipped.is_file()
+    assert hashlib.sha256(shipped.read_bytes()).hexdigest().startswith("bb3f3d13b4182b24")
+
+    base, _ = _base(tmp_path, hidden_size=6656)
+    monkeypatch.chdir(tmp_path)  # no file of that name here, so the shipped one is used
+    main([str(base), str(tmp_path / "out"), "--direction", "muse-glimmer-1.5-30b_point28",
+          "--lambda", "0.875"])
+
+    block = json.loads((tmp_path / "out" / "config.json").read_text())["abliteration_config"]
+    assert len(block["direction"]) == 6656
+    assert block["lambda"] == 0.875
+
+
+def test_the_shipped_name_also_works_with_its_suffix(tmp_path, monkeypatch):
+    base, _ = _base(tmp_path, hidden_size=6656)
+    monkeypatch.chdir(tmp_path)
+
+    main([str(base), str(tmp_path / "out"), "--direction", "muse-glimmer-1.5-30b_point28.pt"])
+
+    assert len(json.loads((tmp_path / "out" / "config.json").read_text())
+               ["abliteration_config"]["direction"]) == 6656
+
+
+def test_a_dangling_symlink_of_the_shipped_name_is_an_error_not_the_shipped_file(
+    tmp_path, monkeypatch
+):
+    base, _ = _base(tmp_path, hidden_size=6656)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "muse-glimmer-1.5-30b_point28").symlink_to(tmp_path / "gone")
+
+    with pytest.raises(SystemExit, match="cannot read direction"):
+        main([str(base), str(tmp_path / "out"), "--direction", "muse-glimmer-1.5-30b_point28"])
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_file_in_the_working_directory_wins_over_the_shipped_name(tmp_path, monkeypatch):
+    base, _ = _base(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    torch.save(torch.ones(8), tmp_path / "muse-glimmer-1.5-30b_point28")
+
+    main([str(base), str(tmp_path / "out"), "--direction", "muse-glimmer-1.5-30b_point28"])
+
+    block = json.loads((tmp_path / "out" / "config.json").read_text())["abliteration_config"]
+    assert len(block["direction"]) == 8
+
+
+def test_a_copied_file_is_writable_even_when_its_source_is_read_only(tmp_path):
+    base, _ = _base(tmp_path)
+    (base / "tokenizer.json").write_text("{}")
+    (base / "tokenizer.json").chmod(0o444)
+    direction = tmp_path / "v.pt"
+    torch.save(torch.ones(8), direction)
+
+    main([str(base), str(tmp_path / "out"), "--direction", str(direction)])
+
+    copy = tmp_path / "out" / "tokenizer.json"
+    assert copy.stat().st_mode & 0o200
+    copy.write_text('{"edited": true}')
+
+
 def test_rejects_an_existing_output(tmp_path):
     base, _ = _base(tmp_path)
     (tmp_path / "out").mkdir()
@@ -367,6 +447,16 @@ def _signal_handlers_are_given_back():
     assert {n: signal.getsignal(getattr(signal, n)) for n in names} == before
 
 
+@pytest.fixture
+def default_signal_handlers():
+    """nohup, background shells and CI runners start Python with SIGHUP ignored."""
+    names = [n for n in ("SIGTERM", "SIGHUP") if hasattr(signal, n)]
+    saved = {n: signal.signal(getattr(signal, n), signal.SIG_DFL) for n in names}
+    yield
+    for name, handler in saved.items():
+        signal.signal(getattr(signal, name), handler)
+
+
 def _fail_on_second_copy(monkeypatch, how):
     """Let the first copied file through, then ``how()`` while the next is copied."""
     import muse_abliterated.cli as cli
@@ -401,7 +491,9 @@ def test_ctrl_c_in_the_middle_of_the_copy_leaves_nothing(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
-def test_a_killed_run_cleans_up_and_exits_with_the_signal_status(tmp_path, monkeypatch, sig):
+def test_a_killed_run_cleans_up_and_exits_with_the_signal_status(
+    tmp_path, monkeypatch, default_signal_handlers, sig
+):
     before = signal.getsignal(sig)
     _fail_on_second_copy(monkeypatch, lambda: os.kill(os.getpid(), sig))
     with pytest.raises(SystemExit) as raised:
@@ -514,7 +606,9 @@ def test_an_ignored_signal_does_not_stop_the_run(tmp_path, monkeypatch, sig):
     assert (tmp_path / "new" / "deeper" / "out" / "config.json").exists()
 
 
-def test_a_run_outside_the_main_thread_leaves_signal_handlers_alone(tmp_path, monkeypatch):
+def test_a_run_outside_the_main_thread_leaves_signal_handlers_alone(
+    tmp_path, monkeypatch, default_signal_handlers
+):
     # Python allows signal.signal in the main thread only; a library caller may not be on it.
     import threading
 

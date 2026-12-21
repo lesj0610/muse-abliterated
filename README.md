@@ -31,8 +31,9 @@ the post-norm rescales per token and per channel after those matrices.
 
 1. Make a direction: one `hidden_size` tensor (`.pt` or `.safetensors`), e.g.
    the difference of mean residual activations on harmful and harmless prompts.
-   `directions/muse-glimmer-1.5-30b_point28.pt` is the one this repository
-   ships (see [Shipped direction](#shipped-direction)).
+   `muse-glimmer-1.5-30b_point28` is the one the package ships (see
+   [Shipped direction](#shipped-direction)); `--direction` takes its bare name,
+   or any path of your own.
 2. Write the checkpoint. Weight files (`.safetensors`, `.bin`, `.pt`, `.pth`,
    `.gguf`) are hard-linked, falling back to a copy across file systems; every
    other file is copied (a top-level `.cache/`, the Hugging Face download state,
@@ -41,7 +42,7 @@ the post-norm rescales per token and per channel after those matrices.
 
    ```
    muse-abliterate /path/to/Muse-Glimmer-1.5-30B-NVFP4 /path/to/out \
-       --direction directions/muse-glimmer-1.5-30b_point28.pt --lambda 0.875 \
+       --direction muse-glimmer-1.5-30b_point28 --lambda 0.875 \
        --source "where v came from"
    ```
 
@@ -82,7 +83,7 @@ covered by unit tests only).
 
 Two things the plugin does to vLLM's configuration, because vLLM offers no other
 hook: it adds a `muse_abliterated` key to `additional_config` (which must be a
-dict, or absent), and, with the switch on, it appends `MUSE_ABLITERATED` to
+dict, as it is by default), and, with the switch on, it appends `MUSE_ABLITERATED` to
 `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`. The second one reaches the Ray actors that
 read that list (the data-parallel engine actors of the vLLM version below). The
 Ray tensor- and pipeline-parallel workers of that version instead take the whole
@@ -104,8 +105,10 @@ dependencies, so installing it never changes an existing vLLM install.
 
 ## Shipped direction
 
-`directions/muse-glimmer-1.5-30b_point28.pt` (6656 fp32 values, unit norm,
-sha256 `bb3f3d13b4182b24...`) with `lambda = 0.875`.
+`src/muse_abliterated/directions/muse-glimmer-1.5-30b_point28.pt` (6656 fp32
+values, unit norm, sha256 `bb3f3d13b4182b24...`, installed with the package)
+with `lambda = 0.875`. A file of the same bare name in the current directory
+takes precedence over it.
 
 How it was made: the BF16 Muse-Glimmer-1.5-30B (Hugging Face transformers)
 processes 519 harmful and 464 harmless prompts, each rendered with the chat

@@ -14,13 +14,34 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      contents: read  # checkout of a private repository
       id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: python -m pip install build && python -m build
+      - name: Check the artifacts match the tag and ship the direction
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python - <<'PY'
+          import glob, os, sys, zipfile
+
+          tag = os.environ["TAG"]
+          wheel = glob.glob("dist/*.whl")
+          sdist = glob.glob("dist/*.tar.gz")
+          assert len(wheel) == 1 and len(sdist) == 1, (wheel, sdist)
+          version = os.path.basename(wheel[0]).split("-")[1]
+          if tag != f"v{version}":
+              sys.exit(f"tag {tag} does not match the built version {version}")
+          names = zipfile.ZipFile(wheel[0]).namelist()
+          need = "muse_abliterated/directions/muse-glimmer-1.5-30b_point28.pt"
+          if need not in names:
+              sys.exit(f"{need} is missing from {wheel[0]}")
+          print("ok", tag, wheel[0])
+          PY
       - uses: pypa/gh-action-pypi-publish@release/v1

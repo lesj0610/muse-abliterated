@@ -103,6 +103,7 @@ def test_parse_folds_lambda_into_a_unit_direction():
         ({"lambda": 1e100, "direction": [1.0, 0.0]}, "at most 2.0"),
         ({"lambda": 1e-300, "direction": [1.0, 0.0]}, "folds to zero"),
         ({"lambda": None, "direction": [1.0, 0.0]}, "must be a number"),
+        ({"lambda": True, "direction": [1.0, 0.0]}, "must be a number"),
         ({"direction": [1.0, 0.0]}, "no 'lambda'"),
         ({"lambda": 1.0}, "no 'direction'"),
         ({"lambda": 1.0, "direction": [1.0, 0.0, 0.0]}, r"shape \(3,\)"),
@@ -111,6 +112,12 @@ def test_parse_folds_lambda_into_a_unit_direction():
 )
 def test_parse_rejects_a_bad_block(block, error):
     with pytest.raises(ValueError, match=error):
+        _parse(block, 2)
+
+
+@pytest.mark.parametrize("block", [[1.0, 0.0], "on", 1.0, True])
+def test_parse_rejects_a_block_that_is_not_an_object(block):
+    with pytest.raises(ValueError, match="must be an object"):
         _parse(block, 2)
 
 

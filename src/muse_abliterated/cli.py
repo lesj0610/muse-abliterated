@@ -19,7 +19,27 @@ from .adapters import find_adapter
 from .direction import fold_lambda, unit_direction
 
 
+BUNDLED_DIRECTIONS = Path(__file__).parent / "directions"
+
+
+def _resolve_direction(path: Path) -> Path:
+    """A bare name (``muse-glimmer-1.5-30b_point28``, with or without ``.pt``) is a
+    direction shipped in the package, unless something of that name exists here."""
+    if len(path.parts) == 1 and not (path.exists() or path.is_symlink()):
+        bundled = BUNDLED_DIRECTIONS / f"{path.name.removesuffix('.pt')}.pt"
+        if bundled.is_file():
+            return bundled
+    return path
+
+
 def _load_direction(path: Path) -> torch.Tensor:
+    try:
+        return _read_direction(path)
+    except Exception as error:  # a missing, damaged or unsupported file is a usage error
+        raise SystemExit(f"cannot read direction {path}: {error}") from None
+
+
+def _read_direction(path: Path) -> torch.Tensor:
     if path.suffix == ".safetensors":
         from safetensors.torch import load_file
 
@@ -50,6 +70,7 @@ def _copy_new(src: Path, dst: Path) -> None:
         with open(src, "rb") as source, open(dst, "xb") as target:
             shutil.copyfileobj(source, target)
         shutil.copystat(src, dst)
+        os.chmod(dst, dst.stat().st_mode | stat.S_IWUSR)  # a copy is ours to edit
     except FileExistsError:
         raise SystemExit(f"{dst} exists already") from None
     except OSError as error:
@@ -182,7 +203,8 @@ def main(argv: list[str] | None = None) -> None:
         "--direction",
         type=Path,
         required=True,
-        help="refusal direction: one hidden_size tensor (.pt or .safetensors)",
+        help="refusal direction: one hidden_size tensor (.pt or .safetensors), or the "
+        "name of one shipped in the package (muse-glimmer-1.5-30b_point28)",
     )
     parser.add_argument("--lambda", dest="lam", type=float, default=1.0)
     parser.add_argument("--source", help="where the direction came from")
@@ -206,7 +228,7 @@ def main(argv: list[str] | None = None) -> None:
     if not isinstance(hidden_size, int) or isinstance(hidden_size, bool):
         raise SystemExit(f"{config_path} has no integer hidden_size")
     try:
-        unit = unit_direction(_load_direction(args.direction), hidden_size)
+        unit = unit_direction(_load_direction(_resolve_direction(args.direction)), hidden_size)
         fold_lambda(unit, args.lam)  # the checks the server runs at startup
     except ValueError as error:
         raise SystemExit(str(error)) from None

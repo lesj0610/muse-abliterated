@@ -36,6 +36,8 @@ def fold_lambda(unit: torch.Tensor, lam: object) -> torch.Tensor:
     buffer would run the model unabliterated without saying so.
     """
     try:
+        if isinstance(lam, bool):  # a JSON ``true`` would pass as 1.0
+            raise TypeError
         value = float(lam)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         raise ValueError(f"abliteration lambda must be a number, got {lam!r}") from None

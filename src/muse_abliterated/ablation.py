@@ -55,7 +55,8 @@ def _ablate_kernel(
 
 def ablate_(x: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
     """``x -= (u . x) u`` along the last dim in fp32, in place; ``u`` is
-    ``direction``. Rows may be strided views; the last dim must be dense."""
+    ``direction``. ``x`` must be viewable as 2-D rows with a dense last dim (a contiguous tensor,
+    or a 2-D view with a row stride)."""
     if x.shape[-1] != direction.numel():
         raise ValueError(
             f"Abliteration needs full hidden rows ({direction.numel()}), got "
@@ -97,6 +98,8 @@ def _hook(owner: nn.Module):
 
 def _parse(config: dict, hidden_size: int) -> torch.Tensor:
     """The shared direction buffer ``sqrt(lam) * v`` (fp32, CPU)."""
+    if not isinstance(config, dict):
+        raise ValueError(f"abliteration_config must be an object, got {type(config).__name__}")
     try:
         lam, direction = config["lambda"], config["direction"]
     except KeyError as missing:
