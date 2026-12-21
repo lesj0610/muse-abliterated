@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to publish
+        description: Tag name to publish, such as v0.1.1 (without refs/tags/)
         required: true
 
 jobs:
@@ -29,7 +29,7 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           python - <<'PY'
-          import glob, os, sys, zipfile
+          import glob, os, sys, tarfile, zipfile
 
           tag = os.environ["TAG"]
           wheel = glob.glob("dist/*.whl")
@@ -38,10 +38,21 @@ jobs:
           version = os.path.basename(wheel[0]).split("-")[1]
           if tag != f"v{version}":
               sys.exit(f"tag {tag} does not match the built version {version}")
-          names = zipfile.ZipFile(wheel[0]).namelist()
           need = "muse_abliterated/directions/muse-glimmer-1.5-30b_point28.pt"
-          if need not in names:
+          if need not in zipfile.ZipFile(wheel[0]).namelist():
               sys.exit(f"{need} is missing from {wheel[0]}")
-          print("ok", tag, wheel[0])
+          # The sdist is what a build from source gets: it must carry the file too.
+          if not any(n.endswith("/src/" + need) for n in tarfile.open(sdist[0]).getnames()):
+              sys.exit(f"{need} is missing from {sdist[0]}")
+          print("ok", tag, wheel[0], sdist[0])
           PY
+      # The CLI and the cache key need only torch and no GPU or vLLM: run their
+      # tests against the built wheel, not the source tree, before anything is
+      # uploaded. (The tests that load vLLM need a GPU and run before a release.)
+      - name: Test the built wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-env"
+          "$RUNNER_TEMP/wheel-env/bin/pip" install torch --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/wheel-env/bin/pip" install pytest safetensors dist/*.whl
+          CUDA_VISIBLE_DEVICES= "$RUNNER_TEMP/wheel-env/bin/python" -m pytest tests/test_cli.py tests/test_revision.py -q
       - uses: pypa/gh-action-pypi-publish@release/v1

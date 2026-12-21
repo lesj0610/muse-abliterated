@@ -89,6 +89,71 @@ def test_non_dense_rows_are_rejected():
         ablate_(x, torch.ones(HIDDEN, device="cuda"))
 
 
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: torch.ones(2 * HIDDEN, device="cuda")[::2],  # stride 2
+        lambda: torch.ones(HIDDEN, dtype=torch.bfloat16, device="cuda"),
+        lambda: torch.ones(HIDDEN, dtype=torch.float64, device="cuda"),
+        lambda: torch.ones(1, HIDDEN, device="cuda"),
+        lambda: torch.ones(HIDDEN),  # on the CPU, x is on the GPU
+    ],
+    ids=["strided", "bf16", "fp64", "2-d", "cpu"],
+)
+def test_a_direction_the_kernel_would_misread_is_rejected(make):
+    x = torch.randn(3, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    before = x.clone()
+    with pytest.raises(ValueError, match="contiguous 1-D float32 tensor"):
+        ablate_(x, make())
+    assert torch.equal(x, before)
+
+
+def test_a_scalar_is_rejected():
+    with pytest.raises(ValueError, match="full hidden rows"):
+        ablate_(torch.tensor(1.0, device="cuda"), torch.ones(1, device="cuda"))
+
+
+def test_rows_that_overlap_are_rejected():
+    x = torch.randn(1, HIDDEN, dtype=torch.bfloat16, device="cuda").expand(4, HIDDEN)
+    before = x.clone()
+    with pytest.raises(ValueError, match="do not overlap"):
+        ablate_(x, torch.ones(HIDDEN, device="cuda"))
+    assert torch.equal(x, before)
+
+
+@pytest.mark.parametrize("mark", ["auto", "backed", "unbacked"])
+def test_the_guards_trace_under_dynamo_for_any_row_count(mark):
+    """The row count of a norm output is dynamic in vLLM's compiled graph; the
+    overlap guard must not need its value (``dynamic_shapes_config`` may be
+    ``unbacked``)."""
+    v = _unit()
+
+    def project(x):
+        y = x * 1
+        ablate_(y, v)
+        return y
+
+    compiled = torch.compile(project, fullgraph=True, backend="eager")
+    torch._dynamo.reset()
+    for rows in (8, 3, 17, 1):
+        x = torch.randn(rows, HIDDEN, dtype=torch.bfloat16, device="cuda")
+        if mark == "backed":
+            torch._dynamo.mark_dynamic(x, 0)
+        elif mark == "unbacked":
+            torch._dynamo.decorators.mark_unbacked(x, 0)
+        torch.testing.assert_close(compiled(x), _reference(x, v, 1.0), atol=0, rtol=1.6e-2)
+
+
+def test_a_single_row_may_have_any_stride():
+    x = torch.randn(3, 2 * HIDDEN, dtype=torch.bfloat16, device="cuda")[:1, :HIDDEN]
+    v = _unit()
+    expected = _reference(x, v, 1.0)
+
+    ablate_(x, v)
+
+    torch.testing.assert_close(x, expected, atol=0, rtol=1.6e-2)
+
+
 def test_parse_folds_lambda_into_a_unit_direction():
     u = _parse({"lambda": 1.44, "direction": [3.0, 4.0]}, 2)
     assert u.tolist() == pytest.approx([0.72, 0.96])  # unit (0.6, 0.8) * sqrt(1.44)
@@ -119,6 +184,14 @@ def test_parse_rejects_a_bad_block(block, error):
 def test_parse_rejects_a_block_that_is_not_an_object(block):
     with pytest.raises(ValueError, match="must be an object"):
         _parse(block, 2)
+
+
+@pytest.mark.parametrize("device", ["meta", "cuda"])
+def test_parse_builds_on_the_cpu_whatever_the_device_context(device):
+    with torch.device(device):
+        u = _parse({"lambda": 1.44, "direction": [3.0, 4.0]}, 2)
+    assert (u.device.type, u.dtype) == ("cpu", torch.float32)
+    assert u.tolist() == pytest.approx([0.72, 0.96])
 
 
 class PPMissingLayer(nn.Identity):
@@ -228,6 +301,25 @@ def test_compiled_graph_matches_eager_and_reads_the_buffer_at_run_time():
     after = compiled(model)
     torch.testing.assert_close(after, run(model), **close)
     assert not torch.allclose(before, after, **close)
+
+
+def test_the_buffer_is_fp32_on_the_construction_device():
+    model = MuseGlimmerModel()
+    config, v = _config()
+    _attach(model, config)
+    assert model.ablit_direction.dtype == torch.float32
+    assert model.ablit_direction.device.type == "cuda"
+    torch.testing.assert_close(model.ablit_direction, v)
+
+
+def test_attaching_on_the_meta_device_is_an_error_not_an_empty_buffer():
+    model = MuseGlimmerModel()
+    config, _ = _config()
+    with torch.device("meta"):
+        with pytest.raises(RuntimeError, match="meta"):
+            attach_abliteration(model, config, MUSE_GLIMMER)
+    assert not hasattr(model, "ablit_direction")
+    assert all(not m._forward_hooks for m in model.modules())
 
 
 def test_without_the_block_nothing_is_hooked():

@@ -55,9 +55,21 @@ def _ablate_kernel(
 
 def ablate_(x: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
     """``x -= (u . x) u`` along the last dim in fp32, in place; ``u`` is
-    ``direction``. ``x`` must be viewable as 2-D rows with a dense last dim (a contiguous tensor,
-    or a 2-D view with a row stride)."""
-    if x.shape[-1] != direction.numel():
+    ``direction``, a contiguous 1-D float32 tensor on ``x``'s device. ``x`` must be
+    viewable as 2-D rows with a dense last dim (a contiguous tensor, or a 2-D view
+    with a row stride) that do not overlap."""
+    if (
+        direction.dim() != 1
+        or direction.dtype != torch.float32
+        or not direction.is_contiguous()
+        or direction.device != x.device
+    ):
+        raise ValueError(
+            "Abliteration direction must be a contiguous 1-D float32 tensor on the "
+            f"device of x, got {direction.dtype} {tuple(direction.shape)} stride "
+            f"{direction.stride()} on {direction.device} (x is on {x.device})"
+        )
+    if x.dim() == 0 or x.shape[-1] != direction.numel():
         raise ValueError(
             f"Abliteration needs full hidden rows ({direction.numel()}), got "
             f"{tuple(x.shape)}"
@@ -65,6 +77,13 @@ def ablate_(x: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
     rows = x.view(-1, x.shape[-1])
     if rows.stride(-1) != 1:
         raise ValueError("In-place abliteration needs unit-stride rows")
+    # The stride comparison first: it is statically false for contiguous rows, so
+    # dynamo never has to decide ``rows.shape[0] > 1`` for an unbacked row count.
+    if rows.stride(0) < rows.shape[1] and rows.shape[0] > 1:
+        raise ValueError(
+            f"In-place abliteration needs rows that do not overlap, got row stride "
+            f"{rows.stride(0)} for rows of {rows.shape[1]}"
+        )
     _ablate_kernel[(rows.shape[0],)](
         rows,
         direction,
@@ -97,14 +116,17 @@ def _hook(owner: nn.Module):
 
 
 def _parse(config: dict, hidden_size: int) -> torch.Tensor:
-    """The shared direction buffer ``sqrt(lam) * v`` (fp32, CPU)."""
+    """The shared direction buffer ``sqrt(lam) * v`` (fp32, CPU). Built on the CPU
+    whatever device context the model is being constructed under: the checks read
+    values back (``.item()``), which a meta tensor cannot give."""
     if not isinstance(config, dict):
         raise ValueError(f"abliteration_config must be an object, got {type(config).__name__}")
     try:
         lam, direction = config["lambda"], config["direction"]
     except KeyError as missing:
         raise ValueError(f"abliteration_config has no {missing.args[0]!r}") from None
-    return fold_lambda(unit_direction(direction, hidden_size), lam)
+    with torch.device("cpu"):
+        return fold_lambda(unit_direction(direction, hidden_size), lam)
 
 
 CACHE_KEY = "muse_abliterated"
@@ -168,9 +190,16 @@ def attach_abliteration(
     if config is None:
         return
     text_config = getattr(hf_config, "text_config", hf_config)
-    model.register_buffer(
-        "ablit_direction", _parse(config, text_config.hidden_size), persistent=False
-    )
+    direction = _parse(config, text_config.hidden_size)
+    device = torch.get_default_device()
+    if device.type == "meta":
+        # Loaders that build on meta and fill in the weights later (vLLM's weight
+        # cache) would leave this non-persistent buffer to be allocated empty.
+        raise RuntimeError(
+            "abliteration cannot be attached while the model is built on the meta "
+            "device: its direction is not in the checkpoint's weights"
+        )
+    model.register_buffer("ablit_direction", direction.to(device), persistent=False)
 
     kinds = {**adapter.writers, **adapter.optional_writers}
     instances: dict[str, list[nn.Module]] = {kind: [] for kind in kinds}
