@@ -53,6 +53,29 @@ def _ablate_kernel(
     )
 
 
+@torch.library.custom_op("muse_abliterated::ablate", mutates_args=("x",))
+def _ablate_op(x: torch.Tensor, direction: torch.Tensor) -> None:
+    """The in-place projection as one opaque op. Dynamo would otherwise trace the
+    Triton launch into every decoder layer's graph as a higher-order op that
+    carries a call-site counter (``constant_args_idx``), so no two layers compile
+    to the same code and vLLM's piecewise backend cannot share one compiled
+    artifact between them (53 instead of 5, several times the compile time).
+    As an op every layer's graph reads the same."""
+    rows = x.view(-1, x.shape[-1])
+    _ablate_kernel[(rows.shape[0],)](
+        rows,
+        direction,
+        rows.stride(0),
+        N=rows.shape[1],
+        BLOCK=triton.next_power_of_2(rows.shape[1]),
+    )
+
+
+@_ablate_op.register_fake
+def _(x: torch.Tensor, direction: torch.Tensor) -> None:
+    return None
+
+
 def ablate_(x: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
     """``x -= (u . x) u`` along the last dim in fp32, in place; ``u`` is
     ``direction``, a contiguous 1-D float32 tensor on ``x``'s device. ``x`` must be
@@ -84,13 +107,7 @@ def ablate_(x: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
             f"In-place abliteration needs rows that do not overlap, got row stride "
             f"{rows.stride(0)} for rows of {rows.shape[1]}"
         )
-    _ablate_kernel[(rows.shape[0],)](
-        rows,
-        direction,
-        rows.stride(0),
-        N=rows.shape[1],
-        BLOCK=triton.next_power_of_2(rows.shape[1]),
-    )
+    _ablate_op(x, direction)
     return x
 
 

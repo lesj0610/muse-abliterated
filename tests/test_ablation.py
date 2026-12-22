@@ -280,7 +280,18 @@ def test_a_lambda_change_reaches_the_hooks_through_the_buffer():
     )
 
 
-def test_compiled_graph_matches_eager_and_reads_the_buffer_at_run_time():
+# vLLM forces the first form (CompilationConfig); torch defaults to the second.
+@pytest.mark.parametrize("functionalized_v2", [False, True])
+def test_compiled_graph_matches_eager_and_reads_the_buffer_at_run_time(
+    functionalized_v2,
+):
+    with torch._inductor.config.patch(
+        enable_auto_functionalized_v2=functionalized_v2
+    ):
+        _check_compiled_graph_matches_eager()
+
+
+def _check_compiled_graph_matches_eager():
     torch.manual_seed(0)
     model = MuseGlimmerModel(layers=2).cuda()
     config, v = _config(layers=2, lam=0.5)
@@ -301,6 +312,42 @@ def test_compiled_graph_matches_eager_and_reads_the_buffer_at_run_time():
     after = compiled(model)
     torch.testing.assert_close(after, run(model), **close)
     assert not torch.allclose(before, after, **close)
+
+
+def test_every_projection_traces_to_the_same_opaque_op():
+    """vLLM's piecewise backend shares one compiled artifact between layers whose
+    graphs read the same. A Triton launch traced into the graph is a higher-order
+    op carrying a counter of its call site (``constant_args_idx``) that grows
+    within one trace, so every layer's graph differed and each was compiled on
+    its own; the projection must trace as one opaque op without such constants."""
+    torch.manual_seed(0)
+    layers = 3
+    model = MuseGlimmerModel(layers=layers).cuda()
+    config, _ = _config(layers=layers)
+    _attach(model, config)
+    x = torch.randn(6, HIDDEN, dtype=torch.bfloat16, device="cuda")
+
+    graphs = []
+
+    def capture(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    def run(m):
+        return m.embed_norm(x) + sum(layer(x) for layer in m.layers)
+
+    # One trace over every layer, as vLLM does before it splits the graph.
+    torch._dynamo.reset()
+    torch.compile(run, fullgraph=True, backend=capture)(model)
+
+    assert len(graphs) == 1
+    nodes = list(graphs[0].graph.nodes)
+    assert not [n for n in nodes if "triton_kernel_wrapper" in str(n.target)]
+    assert not [n for n in nodes if "constant_args_idx" in n.kwargs]
+    ops = [n for n in nodes if "muse_abliterated.ablate" in str(n.target)]
+    assert len(ops) == 1 + 2 * layers  # embedding norm + two writes per layer
+    # Same operands in every call: the written tensor and the shared buffer.
+    assert {len(n.args) for n in ops} == {2} and not any(n.kwargs for n in ops)
 
 
 def test_the_buffer_is_fp32_on_the_construction_device():

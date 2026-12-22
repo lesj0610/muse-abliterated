@@ -100,6 +100,10 @@ same checkpoint with the switch on and off does not share compiled graphs. The
 key's value is a hash of the plugin's own sources (the CLI excluded), so a
 compiled graph from another plugin version is never loaded either.
 
+The projection is registered as one custom op (`muse_abliterated::ablate`), so the
+graphs of identical decoder layers still read the same and vLLM's piecewise
+backend compiles one artifact for all of them, as it does with the switch off.
+
 Install the plugin into the environment that runs vLLM. It declares no
 dependencies, so installing it never changes an existing vLLM install.
 
