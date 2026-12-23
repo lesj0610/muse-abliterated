@@ -47,7 +47,7 @@ def register() -> None:
 
     from vllm import ModelRegistry
 
-    from .models import PREFIX
+    from .models import PREFIX, remember_entry
 
     try:
         from ._modelinfo import key_modelinfo_cache
@@ -64,6 +64,8 @@ def register() -> None:
 
     for adapter in ADAPTERS:
         for arch in adapter.architectures:
+            # Before register_model replaces vLLM's own entry for this name.
+            remember_entry(ModelRegistry, arch)
             ModelRegistry.register_model(
                 arch, f"muse_abliterated.models:{PREFIX}{arch}"
             )

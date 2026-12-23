@@ -10,7 +10,7 @@ torch = pytest.importorskip("torch")
 
 from muse_abliterated import _modelinfo, register  # noqa: E402
 from muse_abliterated.adapters import ADAPTERS  # noqa: E402
-from muse_abliterated.models import PREFIX  # noqa: E402
+from muse_abliterated.models import PREFIX, locations  # noqa: E402
 
 ARCH = next(iter(ADAPTERS[0].architectures))
 
@@ -60,7 +60,7 @@ def test_key_follows_the_subclassed_vllm_package(monkeypatch):
     entry = _entry()
     key = entry._plugin_key()
     real = _modelinfo._package_hash
-    base = ADAPTERS[0].module
+    base = locations(ADAPTERS[0], ARCH)[0][0]
 
     def changed(name):
         return "changed" if name == base else real(name)
@@ -74,6 +74,25 @@ def test_key_follows_the_subclassed_vllm_package(monkeypatch):
     assert entry._plugin_key() is None
 
 
+def test_key_survives_the_model_moving_to_another_module(monkeypatch):
+    """Only one of the candidate modules exists in any vLLM; a missing one is not
+    a missing key, but the key moves with whichever one is there."""
+    entry = _entry()
+    real = _modelinfo._package_hash
+    served = locations(ADAPTERS[0], ARCH)[0][0]
+    key = entry._plugin_key()
+
+    monkeypatch.setattr(
+        _modelinfo, "_package_hash", lambda name: None if name == served else real(name)
+    )
+    _modelinfo._key_for.cache_clear()
+    others = [m for m, _ in locations(ADAPTERS[0], ARCH) if m != served]
+    if any(real(m) for m in others):
+        assert entry._plugin_key() not in (None, key)
+    else:  # nothing is left to hash: no key, vLLM inspects the class each start
+        assert entry._plugin_key() is None
+
+
 def test_key_is_computed_once_and_extra_arguments_pass_through(monkeypatch):
     entry = _entry()
     calls = []
@@ -82,7 +101,9 @@ def test_key_is_computed_once_and_extra_arguments_pass_through(monkeypatch):
         _modelinfo, "_package_hash", lambda name: calls.append(name) or real(name)
     )
     key = entry._plugin_key()
-    assert entry._plugin_key() == key and len(calls) == 2
+    # The plugin package, then every module the base class may come from.
+    assert entry._plugin_key() == key
+    assert len(calls) == 1 + len(locations(ADAPTERS[0], ARCH))
 
     seen = {}
 

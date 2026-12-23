@@ -231,6 +231,26 @@ class MuseGlimmerModel(nn.Module):
             for i in range(layers)
         )
 
+    def embed_input_ids(self, embeddings):
+        # vLLM's is ``self.embed_norm(self.embed_tokens(input_ids))``; this model
+        # has no token table, so the "ids" are the embeddings.
+        return self.embed_norm(embeddings)
+
+    def forward(
+        self, input_ids, positions=None, intermediate_tensors=None, inputs_embeds=None
+    ):
+        # vLLM's signature; a pipeline stage that is not the first reads the
+        # stream it was given instead of embedding.
+        if intermediate_tensors is not None:
+            x = intermediate_tensors["hidden_states"]
+        elif inputs_embeds is not None:
+            x = inputs_embeds
+        else:
+            x = self.embed_input_ids(input_ids)
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            x = layer(x)
+        return x
+
 
 def _attach(model, config, **kwargs):
     # vLLM builds a model under its target device; the buffer follows it.
@@ -346,8 +366,13 @@ def test_every_projection_traces_to_the_same_opaque_op():
     assert not [n for n in nodes if "constant_args_idx" in n.kwargs]
     ops = [n for n in nodes if "muse_abliterated.ablate" in str(n.target)]
     assert len(ops) == 1 + 2 * layers  # embedding norm + two writes per layer
-    # Same operands in every call: the written tensor and the shared buffer.
-    assert {len(n.args) for n in ops} == {2} and not any(n.kwargs for n in ops)
+    # The written tensor, the shared buffer and the ``embedding`` flag, positional.
+    assert {len(n.args) for n in ops} == {3} and not any(n.kwargs for n in ops)
+    # The flag is the only constant and differs only on the one embedding call, so
+    # the writes of every layer still read alike: True once, False in every layer.
+    flags = [n.args[2] for n in ops]
+    assert flags.count(True) == 1 and flags.count(False) == 2 * layers
+    assert flags[0] is True  # it runs before the layers
 
 
 def test_the_buffer_is_fp32_on_the_construction_device():
@@ -418,6 +443,16 @@ class MuseGlimmerForCausalLM(nn.Module):
         super().__init__()
         self.model = MuseGlimmerModel(**kwargs)
         self.perception_emb_norm = _Norm() if vision else None
+
+    def forward(
+        self,
+        input_ids,
+        positions=None,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        **kwargs,
+    ):
+        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
 
 class AbliteratedMuseGlimmerForCausalLM(MuseGlimmerForCausalLM):

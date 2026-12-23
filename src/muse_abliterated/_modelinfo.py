@@ -29,13 +29,16 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.registry import _LazyRegisteredModel, _ModelInfo
 
 from .adapters import find_adapter
-from .models import PREFIX
+from .models import PREFIX, locations
 
 logger = init_logger(f"vllm.{__name__}")
 
 
 def _package_hash(name: str) -> str | None:
-    spec = importlib.util.find_spec(name)
+    try:
+        spec = importlib.util.find_spec(name)
+    except (ImportError, ValueError):
+        return None
     origin = Path(spec.origin) if spec is not None and spec.origin else None
     if origin is None or not origin.exists():
         return None
@@ -45,13 +48,25 @@ def _package_hash(name: str) -> str | None:
 
 @functools.cache
 def _key_for(class_name: str) -> str | None:
-    """Cache key for one registered class, computed once per process."""
+    """Cache key for one registered class, computed once per process.
+
+    The key covers every module the base class may come from (models.py picks
+    the first that provides it), so it moves when whichever one vLLM serves the
+    model from changes, and also when vLLM moves the model to another module.
+    """
     try:
-        adapter = find_adapter(class_name.removeprefix(PREFIX))
+        arch = class_name.removeprefix(PREFIX)
+        adapter = find_adapter(arch)
+        sources = (
+            [_package_hash(module) for module, _ in locations(adapter, arch)]
+            if adapter is not None
+            else []
+        )
+        sources = [h for h in sources if h is not None]
         parts = [
             vllm.__version__,
             _package_hash(__package__),
-            _package_hash(adapter.module) if adapter is not None else None,
+            *(sources or [None]),
         ]
     except Exception:
         parts = [None]
